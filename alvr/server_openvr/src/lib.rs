@@ -1,3 +1,4 @@
+mod desktop;
 mod foveated_encoding;
 mod graphics;
 mod props;
@@ -16,14 +17,15 @@ mod bindings {
 use bindings::*;
 
 use alvr_common::{
-    BUTTON_INFO, HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
+    BUTTON_INFO, HAND_LEFT_AIM_ID, HAND_LEFT_ID, HAND_RIGHT_AIM_ID, HAND_RIGHT_ID,
+    HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
     Pose, ViewParams, error,
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
     warn,
 };
 use alvr_filesystem as afs;
-use alvr_packets::{ButtonValue, Haptics};
+use alvr_packets::{ButtonEntry, ButtonValue, Haptics};
 use alvr_server_core::{
     HandType, ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig,
 };
@@ -35,7 +37,7 @@ use std::{
     collections::VecDeque,
     ffi::{CString, OsStr, c_char, c_void},
     ptr,
-    sync::{Once, mpsc},
+    sync::{LazyLock, Once, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -48,6 +50,28 @@ static HEAD_POSE_QUEUE: Mutex<VecDeque<(Duration, Pose)>> = Mutex::new(VecDeque:
 static FOVEATION_CENTER_QUEUE: Mutex<VecDeque<(Duration, [[f32; 2]; 2])>> =
     Mutex::new(VecDeque::new());
 static EYE_TRACKED_FOVEATION: Mutex<Option<EyeTrackedFoveation>> = Mutex::new(None);
+// alvr-pico desktop ("PC") mode state, see desktop.rs
+static DESKTOP: LazyLock<Mutex<desktop::DesktopMode>> =
+    LazyLock::new(|| Mutex::new(desktop::DesktopMode::default()));
+
+fn forward_buttons(entries: Vec<ButtonEntry>) {
+    for entry in entries {
+        let value = match entry.value {
+            ButtonValue::Binary(value) => FfiButtonValue {
+                type_: FfiButtonType_BUTTON_TYPE_BINARY,
+                __bindgen_anon_1: FfiButtonValue__bindgen_ty_1 {
+                    binary: value.into(),
+                },
+            },
+
+            ButtonValue::Scalar(value) => FfiButtonValue {
+                type_: FfiButtonType_BUTTON_TYPE_SCALAR,
+                __bindgen_anon_1: FfiButtonValue__bindgen_ty_1 { scalar: value },
+            },
+        };
+        unsafe { SetButton(entry.path_id, value) };
+    }
+}
 static EVENT_LOOP_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static IDLE_INIT_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static FACTORY_INIT_DATA: Mutex<Option<FactoryInitData>> = Mutex::new(None);
@@ -236,7 +260,11 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
 
         let mut last_resync = Instant::now();
         loop {
-            let event = match events_receiver.recv_timeout(Duration::from_millis(5)) {
+            let received = events_receiver.recv_timeout(Duration::from_millis(5));
+            // Desktop mode: ☰ gesture timeouts, game-menu pulse, scrolling.
+            let pending = DESKTOP.lock().tick(Instant::now());
+            forward_buttons(pending);
+            let event = match received {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -270,6 +298,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 },
 
                 ServerCoreEvent::ClientDisconnected => unsafe {
+                    DESKTOP.lock().reset();
                     DeinitializeStreaming();
                     *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();
@@ -319,6 +348,21 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         // We need to remove the additional offset that SteamVR adds
                         let target_controller_timestamp =
                             target_timestamp.saturating_sub(controllers_pose_time_offset);
+
+                        // Desktop mode: head (screen placement) and controller aim (laser pointer).
+                        DESKTOP.lock().on_tracking(
+                            context
+                                .get_device_motion(*HEAD_ID, poll_timestamp)
+                                .map(|m| m.pose),
+                            [
+                                context
+                                    .get_device_motion(*HAND_LEFT_AIM_ID, poll_timestamp)
+                                    .map(|m| m.pose),
+                                context
+                                    .get_device_motion(*HAND_RIGHT_AIM_ID, poll_timestamp)
+                                    .map(|m| m.pose),
+                            ],
+                        );
 
                         let ffi_head_motion = if let Some(motion) =
                             context.get_device_motion(*HEAD_ID, poll_timestamp)
@@ -472,22 +516,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     }
                 }
                 ServerCoreEvent::Buttons(entries) => {
-                    for entry in entries {
-                        let value = match entry.value {
-                            ButtonValue::Binary(value) => FfiButtonValue {
-                                type_: FfiButtonType_BUTTON_TYPE_BINARY,
-                                __bindgen_anon_1: FfiButtonValue__bindgen_ty_1 {
-                                    binary: value.into(),
-                                },
-                            },
-
-                            ButtonValue::Scalar(value) => FfiButtonValue {
-                                type_: FfiButtonType_BUTTON_TYPE_SCALAR,
-                                __bindgen_anon_1: FfiButtonValue__bindgen_ty_1 { scalar: value },
-                            },
-                        };
-                        unsafe { SetButton(entry.path_id, value) };
-                    }
+                    // In desktop mode the game gets nothing; ☰ goes through the gesture logic.
+                    let entries = DESKTOP.lock().on_buttons(entries, Instant::now());
+                    forward_buttons(entries);
                 }
                 ServerCoreEvent::RequestIDR => unsafe { RequestIDR() },
                 ServerCoreEvent::CaptureFrame => unsafe { CaptureFrame() },

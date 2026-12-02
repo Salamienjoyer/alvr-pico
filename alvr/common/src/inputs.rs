@@ -64,6 +64,9 @@ devices! {
     (GENERIC_TRACKER_1, "/user/generic_tracker/1"),
     (GENERIC_TRACKER_2, "/user/generic_tracker/2"),
     (GENERIC_TRACKER_3, "/user/generic_tracker/3"),
+    // alvr-pico: controller pointing (aim) poses, for the desktop mode laser pointer
+    (HAND_LEFT_AIM, "/user/hand/left/aim"),
+    (HAND_RIGHT_AIM, "/user/hand/right/aim"),
 }
 
 pub enum ButtonType {

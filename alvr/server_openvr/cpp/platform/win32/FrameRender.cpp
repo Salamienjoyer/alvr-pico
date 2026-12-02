@@ -2,6 +2,7 @@
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
+#include "DesktopView.h"
 
 extern uint64_t g_DriverTestMode;
 
@@ -607,6 +608,25 @@ bool FrameRender::RenderFrame(
 
     // I think the negative Y basis is a handedness thing?
     DirectX::XMMATRIX identityMat = DirectX::XMLoadFloat4x4(&_identityMat);
+
+    // alvr-pico desktop mode: the PC desktop on a virtual screen replaces the game's layers
+    // (the game keeps running; post-processing below still applies).
+    {
+        const D3D11_VIEWPORT viewports[2] = { m_viewportL, m_viewportR };
+        const D3D11_RECT scissors[2] = { m_scissorL, m_scissorR };
+        if (DesktopView::Instance().Render(
+                m_pD3DRender->GetDevice(),
+                m_pD3DRender->GetContext(),
+                m_pRenderTargetView.Get(),
+                viewports,
+                scissors,
+                poses[0],
+                m_viewProj,
+                m_eyeToHead
+            )) {
+            layerCount = 0;
+        }
+    }
 
     for (int i = 0; i < layerCount; i++) {
         ID3D11Texture2D* textures[2];

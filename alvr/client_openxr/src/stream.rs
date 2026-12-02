@@ -8,10 +8,11 @@ use alvr_client_core::{
 };
 use alvr_common::{
     AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
-    HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
+    DeviceMotion, HAND_LEFT_AIM_ID, HAND_LEFT_ID, HAND_RIGHT_AIM_ID, HAND_RIGHT_ID, HEAD_ID, Pose,
+    RelaxedAtomic, ViewParams,
     anyhow::Result,
     error,
-    glam::{UVec2, Vec2},
+    glam::{UVec2, Vec2, Vec3},
     parking_lot::RwLock,
 };
 use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
@@ -604,6 +605,25 @@ fn stream_input_loop(
             && let Some(motion) = right_hand_data.grip_motion
         {
             device_motions.push((*HAND_RIGHT_ID, motion));
+        }
+
+        // alvr-pico: aim poses for the desktop mode pointer (old servers ignore unknown ids).
+        for (hand, id) in [(0, *HAND_LEFT_AIM_ID), (1, *HAND_RIGHT_AIM_ID)] {
+            if let Some(pose) = crate::interaction::get_aim_pose(
+                &xr_session,
+                stage_reference_space,
+                now,
+                &int_ctx.hands_interaction[hand],
+            ) {
+                device_motions.push((
+                    id,
+                    DeviceMotion {
+                        pose,
+                        linear_velocity: Vec3::ZERO,
+                        angular_velocity: Vec3::ZERO,
+                    },
+                ));
+            }
         }
 
         if int_ctx.multimodal_hands_enabled

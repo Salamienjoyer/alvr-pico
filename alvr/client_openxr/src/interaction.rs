@@ -769,6 +769,33 @@ pub fn get_head_data(
 }
 
 #[expect(clippy::too_many_arguments)]
+/// alvr-pico: where the controller points (OpenXR aim pose), for the desktop mode laser.
+pub fn get_aim_pose(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    reference_space: &xr::Space,
+    time: Duration,
+    hand_source: &HandInteraction,
+) -> Option<Pose> {
+    if !hand_source
+        .aim_action
+        .is_active(xr_session, xr::Path::NULL)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let location = hand_source
+        .aim_space
+        .locate(reference_space, crate::to_xr_time(time))
+        .ok()?;
+    location
+        .location_flags
+        .contains(xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID)
+        .then(|| Pose {
+            orientation: crate::from_xr_quat(location.pose.orientation),
+            position: crate::from_xr_vec3(location.pose.position),
+        })
+}
+
 pub fn get_hand_data(
     xr_session: &xr::Session<xr::OpenGlEs>,
     platform: Platform,

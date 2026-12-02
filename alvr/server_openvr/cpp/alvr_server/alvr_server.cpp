@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include "platform/win32/CEncoder.h"
+#include "platform/win32/DesktopView.h"
 #include <windows.h>
 #elif __APPLE__
 #include "platform/macos/CEncoder.h"
@@ -510,6 +511,23 @@ void SetProximityState(bool headset_is_worn) {
 void SetChaperoneArea(float areaWidth, float areaHeight) {
     _SetChaperoneArea(areaWidth, areaHeight);
 }
+
+#ifdef _WIN32
+void SetDesktopView(FfiDesktopView view) { DesktopView::Instance().SetView(view); }
+float GetDesktopAspect() { return DesktopView::Instance().Aspect(); }
+void DesktopMouseMove(float u, float v) { DesktopView::Instance().MouseMove(u, v); }
+void DesktopMouseButton(unsigned int button, bool down) {
+    DesktopView::Instance().MouseButton(button, down);
+}
+void DesktopMouseScroll(float amount) { DesktopView::Instance().MouseScroll(amount); }
+#else
+// Desktop mode is Windows-only for now.
+void SetDesktopView(FfiDesktopView) {}
+float GetDesktopAspect() { return 16.0f / 9.0f; }
+void DesktopMouseMove(float, float) {}
+void DesktopMouseButton(unsigned int, bool) {}
+void DesktopMouseScroll(float) {}
+#endif
 
 void CaptureFrame() {
 #ifndef __APPLE__

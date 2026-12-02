@@ -31,6 +31,17 @@ struct FfiViewParams {
     FfiFov fov;
 };
 
+// alvr-pico desktop ("PC") mode: what to draw instead of the game.
+struct FfiDesktopView {
+    bool active;
+    float center[3];  // screen centre, tracking space (metres)
+    float yaw;        // rotation around +Y; the screen faces +Z rotated by yaw
+    float width;      // metres; height follows the monitor's aspect
+    float pointerU, pointerV;  // laser-pointer hit, 0..1 from the top-left
+    bool pointerVisible;
+    bool pointerPressed;
+};
+
 struct FfiHandSkeleton {
     float jointPositions[31][3];
     FfiQuat jointRotations[31];
@@ -257,6 +268,12 @@ extern "C" void ShutdownOpenvrClient();
 extern "C" void SetChaperoneArea(float areaWidth, float areaHeight);
 
 extern "C" void CaptureFrame();
+
+extern "C" void SetDesktopView(FfiDesktopView view);
+extern "C" float GetDesktopAspect();
+extern "C" void DesktopMouseMove(float u, float v);
+extern "C" void DesktopMouseButton(unsigned int button, bool down);
+extern "C" void DesktopMouseScroll(float amount);
 
 // NalParsing.cpp
 void ParseFrameNals(

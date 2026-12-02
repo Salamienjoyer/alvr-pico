@@ -130,6 +130,9 @@ impl TrackingManager {
             (*inp::BODY_LEFT_FOOT_ID, MotionConfig::default()),
             (*inp::BODY_RIGHT_KNEE_ID, MotionConfig::default()),
             (*inp::BODY_RIGHT_FOOT_ID, MotionConfig::default()),
+            // alvr-pico: aim poses (desktop mode pointer) need the same recentering as the rest
+            (*inp::HAND_LEFT_AIM_ID, MotionConfig::default()),
+            (*inp::HAND_RIGHT_AIM_ID, MotionConfig::default()),
         ]);
 
         if let Switch::Enabled(controllers) = &headset_config.controllers {
