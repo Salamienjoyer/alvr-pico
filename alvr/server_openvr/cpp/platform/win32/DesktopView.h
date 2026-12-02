@@ -11,7 +11,10 @@
 #include <dxgi1_2.h>
 #include <wrl.h>
 
+#include <atomic>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 #include "alvr_server/bindings.h"
 #include "alvr_server/openvr_driver_wrap.h"
@@ -24,6 +27,8 @@ public:
     bool Active();
     // Width / height of the captured monitor (16:9 until the first capture).
     float Aspect();
+    // 0 off, 1 starting, 2 DXGI capture, 3 GDI capture (fallback), -1 failing
+    int Status();
 
     // Draws the screen into both eye viewports of the composition target.
     // Returns false when desktop mode is off (caller renders the game as usual).
@@ -45,6 +50,11 @@ public:
 
 private:
     bool EnsurePipeline(ID3D11Device* device);
+    bool EnsureDesktopTexture(ID3D11Device* device, UINT w, UINT h);
+    void StartGdi();
+    void StopGdi();
+    void GdiLoop();
+    bool UploadGdiFrame(ID3D11Device* device, ID3D11DeviceContext* ctx);
     bool EnsureCapture(ID3D11Device* device);
     void ReleaseCapture();
     void Capture(ID3D11Device* device, ID3D11DeviceContext* ctx);
@@ -75,4 +85,15 @@ private:
     bool m_haveFrame = false;
     DWORD m_lastCaptureAttempt = 0;
     bool m_loggedFailure = false;
+    bool m_dxgiFrameSeen = false;  // the current duplication has delivered a picture
+    std::atomic<int> m_status { 0 };
+
+    // GDI fallback (BitBlt on a worker thread, ~30 fps) for when Desktop Duplication isn't
+    // available: other GPU without sharing, protected content, driver quirks...
+    std::thread m_gdiThread;
+    std::atomic<bool> m_gdiRun { false };
+    std::mutex m_gdiMutex;
+    std::vector<uint8_t> m_gdiPixels;  // BGRA, top-down
+    UINT m_gdiW = 0, m_gdiH = 0;
+    bool m_gdiNew = false;
 };

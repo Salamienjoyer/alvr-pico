@@ -515,6 +515,7 @@ void SetChaperoneArea(float areaWidth, float areaHeight) {
 #ifdef _WIN32
 void SetDesktopView(FfiDesktopView view) { DesktopView::Instance().SetView(view); }
 float GetDesktopAspect() { return DesktopView::Instance().Aspect(); }
+int GetDesktopStatus() { return DesktopView::Instance().Status(); }
 void DesktopMouseMove(float u, float v) { DesktopView::Instance().MouseMove(u, v); }
 void DesktopMouseButton(unsigned int button, bool down) {
     DesktopView::Instance().MouseButton(button, down);
@@ -524,6 +525,7 @@ void DesktopMouseScroll(float amount) { DesktopView::Instance().MouseScroll(amou
 // Desktop mode is Windows-only for now.
 void SetDesktopView(FfiDesktopView) {}
 float GetDesktopAspect() { return 16.0f / 9.0f; }
+int GetDesktopStatus() { return 0; }
 void DesktopMouseMove(float, float) {}
 void DesktopMouseButton(unsigned int, bool) {}
 void DesktopMouseScroll(float) {}

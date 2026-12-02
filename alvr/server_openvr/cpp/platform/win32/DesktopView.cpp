@@ -15,6 +15,24 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
+// vrserver isn't DPI aware: Windows would hand us scaled ("virtualized") coordinates on
+// high-DPI monitors, so capture and mouse math run per-monitor aware on this thread.
+struct PerMonitorDpi {
+    using SetCtx = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    SetCtx set = nullptr;
+    DPI_AWARENESS_CONTEXT old = nullptr;
+    PerMonitorDpi() {
+        if (HMODULE u = GetModuleHandleW(L"user32.dll"))
+            set = reinterpret_cast<SetCtx>(GetProcAddress(u, "SetThreadDpiAwarenessContext"));
+        if (set)
+            old = set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    ~PerMonitorDpi() {
+        if (set && old)
+            set(old);
+    }
+};
+
 // Corners arrive already projected (CPU side), so the shaders stay tiny and are compiled
 // at runtime (no new .cso build step).
 const char* kShader = R"(
@@ -22,7 +40,7 @@ cbuffer DesktopCB : register(b0) {
     float4 corners[4];   // clip-space positions: TL, TR, BL, BR
     float4 pointer;      // u, v, radius (in screen heights), visible (0/1)
     float4 pointerColor; // rgb, pressed
-    float4 screenInfo;   // aspect, has picture, unused, unused
+    float4 screenInfo;   // aspect, has picture, capture failing, unused
 };
 Texture2D desk : register(t0);
 SamplerState samp : register(s0);
@@ -37,10 +55,12 @@ VSOut vs_main(uint id : SV_VertexID) {
 }
 
 float4 ps_main(VSOut i) : SV_Target {
-    float3 c = screenInfo.y > 0.5 ? desk.Sample(samp, i.uv).rgb : float3(0.02, 0.02, 0.025);
+    // No picture yet: dark blue = starting, dark red = capture failing (see the ALVR log).
+    float3 none = screenInfo.z > 0.5 ? float3(0.06, 0.004, 0.004) : float3(0.004, 0.008, 0.03);
+    float3 c = screenInfo.y > 0.5 ? desk.Sample(samp, i.uv).rgb : none;
     // Thin frame around the screen.
     float2 edge = min(i.uv, 1.0 - i.uv) * float2(screenInfo.x, 1.0);
-    if (min(edge.x, edge.y) < 0.004) c = float3(0.05, 0.06, 0.08);
+    if (min(edge.x, edge.y) < 0.004) c = float3(0.02, 0.025, 0.035);
     if (pointer.w > 0.5) {
         float2 d = (i.uv - pointer.xy) * float2(screenInfo.x, 1.0);
         float r = length(d);
@@ -105,6 +125,8 @@ bool DesktopView::Active() {
     return m_view.active;
 }
 
+int DesktopView::Status() { return m_status; }
+
 float DesktopView::Aspect() {
     std::lock_guard<std::mutex> lk(m_mutex);
     return m_aspect;
@@ -161,6 +183,7 @@ bool DesktopView::EnsurePipeline(ID3D11Device* device) {
 }
 
 void DesktopView::ReleaseCapture() {
+    m_dxgiFrameSeen = false;
     m_dupl.Reset();
     m_captureDevice.Reset();
     m_captureCtx.Reset();
@@ -176,6 +199,7 @@ bool DesktopView::EnsureCapture(ID3D11Device* device) {
     if (now - m_lastCaptureAttempt < 1000)
         return false;
     m_lastCaptureAttempt = now;
+    PerMonitorDpi dpi;
 
     ComPtr<IDXGIDevice> dxgiDevice;
     ComPtr<IDXGIAdapter> renderAdapter;
@@ -241,7 +265,10 @@ bool DesktopView::EnsureCapture(ID3D11Device* device) {
     HRESULT hr = output1->DuplicateOutput(dupDevice, &m_dupl);
     if (FAILED(hr)) {
         if (!m_loggedFailure)
-            Error("DesktopView: DuplicateOutput failed (0x%08x)\n", (unsigned)hr);
+            Error(
+                "DesktopView: DuplicateOutput failed (0x%08x) - using the slower GDI capture\n",
+                (unsigned)hr
+            );
         m_loggedFailure = true;
         ReleaseCapture();
         return false;
@@ -281,32 +308,24 @@ void DesktopView::Capture(ID3D11Device* device, ID3D11DeviceContext* ctx) {
     }
     ComPtr<ID3D11Texture2D> frame;
     res->QueryInterface(IID_PPV_ARGS(&frame));
-    if (frame && info.LastPresentTime.QuadPart != 0) {
+    // LastPresentTime == 0 means only the mouse moved, but the surface still holds the whole
+    // desktop: take it anyway until we have a first picture (a static desktop may never
+    // produce another "real" frame).
+    if (frame && (info.LastPresentTime.QuadPart != 0 || !m_dxgiFrameSeen)) {
         D3D11_TEXTURE2D_DESC fd {};
         frame->GetDesc(&fd);
-        if (!m_desktopTex || fd.Width != m_texW || fd.Height != m_texH) {
-            m_desktopTex.Reset();
-            m_desktopSrv.Reset();
+        if (!m_desktopTex || fd.Width != m_texW || fd.Height != m_texH || (m_captureDevice && !m_sharedOnCapture)) {
             m_sharedOnCapture.Reset();
             m_sharedOnRender.Reset();
-            D3D11_TEXTURE2D_DESC td {};
-            td.Width = fd.Width;
-            td.Height = fd.Height;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;  // so we can sample it as sRGB
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            device->CreateTexture2D(&td, nullptr, &m_desktopTex);
-            D3D11_SHADER_RESOURCE_VIEW_DESC sv {};
-            sv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-            sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            sv.Texture2D.MipLevels = 1;
-            if (m_desktopTex)
-                device->CreateShaderResourceView(m_desktopTex.Get(), &sv, &m_desktopSrv);
+            EnsureDesktopTexture(device, fd.Width, fd.Height);
             if (m_captureDevice) {
-                D3D11_TEXTURE2D_DESC sh = td;
+                D3D11_TEXTURE2D_DESC sh {};
+                sh.Width = fd.Width;
+                sh.Height = fd.Height;
+                sh.MipLevels = 1;
+                sh.ArraySize = 1;
+                sh.SampleDesc.Count = 1;
+                sh.Usage = D3D11_USAGE_DEFAULT;
                 sh.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
                 sh.BindFlags = 0;
                 sh.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
@@ -316,13 +335,13 @@ void DesktopView::Capture(ID3D11Device* device, ID3D11DeviceContext* ctx) {
                 if (m_sharedOnCapture && SUCCEEDED(m_sharedOnCapture.As(&r)) && SUCCEEDED(r->GetSharedHandle(&h)))
                     device->OpenSharedResource(h, IID_PPV_ARGS(&m_sharedOnRender));
             }
-            m_texW = fd.Width;
-            m_texH = fd.Height;
         }
         if (!m_captureDevice) {
-            if (m_desktopTex)
+            if (m_desktopTex) {
                 ctx->CopyResource(m_desktopTex.Get(), frame.Get());
-            m_haveFrame = m_desktopTex != nullptr;
+                m_haveFrame = true;
+                m_dxgiFrameSeen = true;
+            }
         } else if (m_sharedOnCapture && m_sharedOnRender) {
             ComPtr<IDXGIKeyedMutex> km;
             m_sharedOnCapture.As(&km);
@@ -330,6 +349,7 @@ void DesktopView::Capture(ID3D11Device* device, ID3D11DeviceContext* ctx) {
                 m_captureCtx->CopyResource(m_sharedOnCapture.Get(), frame.Get());
                 km->ReleaseSync(1);
                 m_captureCtx->Flush();
+                m_dxgiFrameSeen = true;
             }
         }
     }
@@ -345,6 +365,130 @@ void DesktopView::Capture(ID3D11Device* device, ID3D11DeviceContext* ctx) {
             m_haveFrame = true;
         }
     }
+}
+
+bool DesktopView::EnsureDesktopTexture(ID3D11Device* device, UINT w, UINT h) {
+    if (m_desktopTex && m_texW == w && m_texH == h)
+        return true;
+    m_desktopTex.Reset();
+    m_desktopSrv.Reset();
+    m_haveFrame = false;
+    D3D11_TEXTURE2D_DESC td {};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;  // so we can sample it as sRGB
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &m_desktopTex)))
+        return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv {};
+    sv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MipLevels = 1;
+    device->CreateShaderResourceView(m_desktopTex.Get(), &sv, &m_desktopSrv);
+    m_texW = w;
+    m_texH = h;
+    return m_desktopSrv != nullptr;
+}
+
+void DesktopView::StartGdi() {
+    if (m_gdiRun)
+        return;
+    if (m_gdiThread.joinable())
+        m_gdiThread.join();
+    m_gdiRun = true;
+    m_gdiThread = std::thread([this] { GdiLoop(); });
+    Info("DesktopView: GDI capture started\n");
+}
+
+void DesktopView::StopGdi() {
+    m_gdiRun = false;
+    if (m_gdiThread.joinable())
+        m_gdiThread.join();
+}
+
+void DesktopView::GdiLoop() {
+    PerMonitorDpi dpi;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = nullptr;
+    void* bits = nullptr;
+    int bw = 0, bh = 0;
+    while (m_gdiRun) {
+        const DWORD start = GetTickCount();
+        // Primary monitor (the one containing 0,0).
+        MONITORINFO mi { sizeof mi };
+        GetMonitorInfoW(MonitorFromPoint(POINT { 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
+        const RECT r = mi.rcMonitor;
+        const int w = r.right - r.left, h = r.bottom - r.top;
+        if (w > 0 && h > 0) {
+            if (w != bw || h != bh) {
+                if (bmp)
+                    DeleteObject(bmp);
+                BITMAPINFO bi {};
+                bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h;  // top-down
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                SelectObject(mem, bmp);
+                bw = w;
+                bh = h;
+            }
+            if (bmp && bits && BitBlt(mem, 0, 0, w, h, screen, r.left, r.top, SRCCOPY | CAPTUREBLT)) {
+                // Windows' own cursor (DXGI path draws our pointer dot instead).
+                CURSORINFO ci { sizeof ci };
+                if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+                    ICONINFO ii {};
+                    if (GetIconInfo(ci.hCursor, &ii)) {
+                        DrawIconEx(
+                            mem, ci.ptScreenPos.x - r.left - int(ii.xHotspot),
+                            ci.ptScreenPos.y - r.top - int(ii.yHotspot), ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL
+                        );
+                        if (ii.hbmMask)
+                            DeleteObject(ii.hbmMask);
+                        if (ii.hbmColor)
+                            DeleteObject(ii.hbmColor);
+                    }
+                }
+                GdiFlush();
+                std::lock_guard<std::mutex> lk(m_gdiMutex);
+                m_gdiPixels.assign((const uint8_t*)bits, (const uint8_t*)bits + size_t(w) * h * 4);
+                m_gdiW = w;
+                m_gdiH = h;
+                m_gdiNew = true;
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                m_monitorRect = r;
+                m_aspect = float(w) / float(h);
+            }
+        }
+        const DWORD spent = GetTickCount() - start;
+        if (spent < 33)
+            Sleep(33 - spent);
+    }
+    if (bmp)
+        DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+}
+
+bool DesktopView::UploadGdiFrame(ID3D11Device* device, ID3D11DeviceContext* ctx) {
+    std::lock_guard<std::mutex> lk(m_gdiMutex);
+    if (!m_gdiNew || m_gdiPixels.empty())
+        return false;
+    m_gdiNew = false;
+    if (!EnsureDesktopTexture(device, m_gdiW, m_gdiH))
+        return false;
+    ctx->UpdateSubresource(m_desktopTex.Get(), 0, nullptr, m_gdiPixels.data(), m_gdiW * 4, 0);
+    m_haveFrame = true;
+    return true;
 }
 
 bool DesktopView::Render(
@@ -365,16 +509,28 @@ bool DesktopView::Render(
         aspect = m_aspect;
     }
     if (!view.active) {
-        // Free the duplication (and the GPU it keeps busy) when not needed.
+        // Free the duplication / GDI thread (and the GPU, CPU they use) when not needed.
         if (m_dupl)
             ReleaseCapture();
+        StopGdi();
+        m_status = 0;
         return false;
     }
     if (!EnsurePipeline(device))
         return false;
     Capture(device, ctx);
+    // DXGI duplication is the fast path; while it has no picture, GDI fills in.
+    if (m_dxgiFrameSeen) {
+        StopGdi();
+        m_status = 2;
+    } else {
+        StartGdi();
+        UploadGdiFrame(device, ctx);
+        m_status = m_haveFrame ? 3 : (m_dupl ? 1 : -1);
+    }
 
-    const float bg[4] = { 0.035f, 0.04f, 0.05f, 1.0f };
+    // Linear values: the target is sRGB, so these come out as a dark, slightly blue grey.
+    const float bg[4] = { 0.004f, 0.005f, 0.008f, 1.0f };
     ctx->ClearRenderTargetView(rtv, bg);
 
     // Screen corners in tracking space: centre + yaw, flat.
@@ -423,6 +579,7 @@ bool DesktopView::Render(
         cb.pointerColor[2] = 1.0f;
         cb.screenInfo[0] = aspect;
         cb.screenInfo[1] = (m_haveFrame && m_desktopSrv) ? 1.0f : 0.0f;
+        cb.screenInfo[2] = m_status < 0 ? 1.0f : 0.0f;
         D3D11_MAPPED_SUBRESOURCE mapped {};
         if (SUCCEEDED(ctx->Map(m_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             memcpy(mapped.pData, &cb, sizeof cb);
@@ -441,6 +598,7 @@ bool DesktopView::Render(
 // ---- mouse ----
 
 void DesktopView::MouseMove(float u, float v) {
+    PerMonitorDpi dpi;  // physical pixels for GetSystemMetrics, like the capture rect
     RECT r;
     {
         std::lock_guard<std::mutex> lk(m_mutex);

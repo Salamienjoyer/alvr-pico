@@ -271,6 +271,8 @@ extern "C" void CaptureFrame();
 
 extern "C" void SetDesktopView(FfiDesktopView view);
 extern "C" float GetDesktopAspect();
+// 0 off, 1 starting, 2 DXGI capture, 3 GDI capture (fallback), -1 capture failing
+extern "C" int GetDesktopStatus();
 extern "C" void DesktopMouseMove(float u, float v);
 extern "C" void DesktopMouseButton(unsigned int button, bool down);
 extern "C" void DesktopMouseScroll(float amount);

@@ -9,7 +9,7 @@
 
 use crate::bindings::{
     DesktopMouseButton, DesktopMouseMove, DesktopMouseScroll, FfiDesktopView, GetDesktopAspect,
-    SetDesktopView,
+    GetDesktopStatus, SetDesktopView,
 };
 use alvr_common::{
     LEFT_MENU_CLICK_ID, LEFT_THUMBSTICK_CLICK_ID, LEFT_THUMBSTICK_Y_ID, LEFT_TRIGGER_CLICK_ID,
@@ -169,6 +169,8 @@ pub struct DesktopMode {
     stick_y: [f32; 2],
     stick_click: [bool; 2],
     last_scroll: Instant,
+    capture_status: i32,
+    last_status_check: Instant,
 }
 
 impl Default for DesktopMode {
@@ -191,6 +193,8 @@ impl Default for DesktopMode {
             stick_y: [0.0; 2],
             stick_click: [false; 2],
             last_scroll: Instant::now(),
+            capture_status: 0,
+            last_status_check: Instant::now(),
         }
     }
 }
@@ -262,6 +266,24 @@ impl DesktopMode {
                 path_id: *LEFT_MENU_CLICK_ID,
                 value: ButtonValue::Binary(false),
             });
+        }
+        // Report how the desktop is being captured (shows up in the ALVR dashboard log).
+        if self.active && now.saturating_duration_since(self.last_status_check) > Duration::from_millis(500) {
+            self.last_status_check = now;
+            let status = unsafe { GetDesktopStatus() };
+            if status != self.capture_status {
+                self.capture_status = status;
+                match status {
+                    2 => alvr_common::info!("Desktop mode: capturing with DXGI Desktop Duplication"),
+                    3 => alvr_common::warn!(
+                        "Desktop mode: DXGI Desktop Duplication unavailable, using slower GDI capture"
+                    ),
+                    -1 => alvr_common::warn!(
+                        "Desktop mode: the desktop can't be captured (see DesktopView errors above)"
+                    ),
+                    _ => (),
+                }
+            }
         }
         if self.active {
             let y = if self.stick_y[0].abs() > self.stick_y[1].abs() {
