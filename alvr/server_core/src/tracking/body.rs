@@ -180,11 +180,13 @@ pub fn extract_default_trackers(skeleton: &BodySkeleton) -> Vec<(u64, DeviceMoti
             }
         }
         BodySkeleton::Bd(skeleton) => {
-            if let Some(pose) = skeleton.0[SPINE3_BD] {
+            // Pelvis -> hips, upper spine -> chest (as in the original PICO body tracking
+            // support, #2674; the 2025-07 refactor had them swapped).
+            if let Some(pose) = skeleton.0[PELVIS_BD] {
                 poses.push((*BODY_HIPS_ID, pose));
             }
 
-            if let Some(pose) = skeleton.0[PELVIS_BD] {
+            if let Some(pose) = skeleton.0[SPINE3_BD] {
                 poses.push((*BODY_CHEST_ID, pose));
             }
 
